@@ -1,0 +1,33 @@
+# Supplied challenge dataset: never commit or redistribute it
+dataset-repo/
+dataset/
+demo_data/
+media/
+*.sqlite
+marketing_requests.csv
+sample_marketing_requests.csv
+sample_output.csv
+
+# Generated submission / demo artifacts (regenerate with run.py)
+output.csv
+code.zip
+chat_transcript.zip
+demo/
+traces/
+evaluation/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Secrets / local config
+.env
+.env.*
+*.pem
+*.key
+credentials*
+*secret*
