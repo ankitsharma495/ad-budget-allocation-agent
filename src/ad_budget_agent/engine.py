@@ -1,6 +1,8 @@
 """Deterministic decision engine + output contract (PRD sections 7-8, 15-16).
 
-No LLM is involved in any number or allocation. The hard post-check
+No LLM is involved in any number or allocation (the optional LLM
+layer in llm_agent.py only enriches prose fields behind a validator).
+The hard post-check
 (``validate_plan``) runs outside/after ranking and trims any violation.
 Question-specific rules stated in the request text (minimum confirmed
 outcomes, shared caps, signed contribution terms, one-block bookings,
@@ -50,7 +52,7 @@ def parse_request_rules(req: Request) -> dict:
                    "project_round_down": False, "test_per_arm_usd": None,
                    "test_fee_usd": None, "draft_question": None,
                    "peer_delivery_id": None, "followup_only_if_zero_ad": None,
-                   "review_date": None}
+                   "review_date": None, "creative_requirement": None}
     m = re.search(r"at least\s+(\d+)\s+confirmed outcomes", q, re.I)
     if m:
         rules["min_outcomes"] = int(m.group(1))
@@ -95,7 +97,39 @@ def parse_request_rules(req: Request) -> dict:
                   q, re.I)
     if m:
         rules["followup_only_if_zero_ad"] = m.group(1)
+    m = re.search(r"[Pp]lacement approval requires the shipped creative "
+                  r"to use (.+?)\.(?:\s|$)", q)
+    if m:
+        rules["creative_requirement"] = m.group(1).strip()
     return rules
+
+
+_CREATIVE_STOPWORDS = {"creative", "copy", "wording", "visual", "video",
+                       "still", "message", "explainer", "and", "or",
+                       "the", "with", "focused"}
+
+
+def _creative_tokens(text) -> set:
+    return {t for t in re.split(r"[^a-z0-9]+", str(text or "").lower())
+            if len(t) > 2 and t not in _CREATIVE_STOPWORDS}
+
+
+def creative_requirement_scores(requirement, candidates) -> dict:
+    """Token overlap between a placement-approval creative requirement
+    and each candidate's actual copy/media. The requirement names the
+    shipped creative (e.g. 'AirPods Max 2 creative'); a candidate whose
+    copy/media does not carry those distinctive tokens cannot be
+    funded under that approval, however good its metrics are."""
+    want = _creative_tokens(requirement)
+    scores = {}
+    for c in candidates:
+        ad = c.ad
+        text = " ".join(str(x or "") for x in (
+            getattr(ad, "copy", None), getattr(ad, "headline", None),
+            getattr(ad, "cta", None), getattr(ad, "media_path", None),
+            getattr(ad, "brand", None))) if ad else ""
+        scores[id(c)] = len(want & _creative_tokens(text))
+    return scores
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +301,18 @@ def build_plan(store: DataStore, req: Request,
         limit = store.current_ad_limit(p["ad_id"], p["variant_id"],
                                        req.as_of, p["scope_id"])
         candidates.append(Candidate(p, scope, ad, limit, req, rules))
+
+    if rules.get("creative_requirement") and len(candidates) > 1:
+        scores = creative_requirement_scores(
+            rules["creative_requirement"], candidates)
+        best = max(scores.values()) if scores else 0
+        if best >= 2:
+            for c in candidates:
+                if scores[id(c)] < best:
+                    c.reasons.append(
+                        "creative does not match the placement-approval "
+                        f"requirement ({rules['creative_requirement']})")
+                    c.fundable = False
 
     fundable = sorted([c for c in candidates if c.fundable],
                       key=lambda c: (-(c.score if c.score is not None else -1e18),
@@ -744,7 +790,17 @@ def plan_row(plan: dict) -> dict:
 
 
 def run_agent(data_dir, output_path, requests_file="marketing_requests.csv",
-              trace_path=None) -> list[dict]:
+              trace_path=None, llm_client=None, llm_max_cases=None,
+              llm_batch_size=20) -> list[dict]:
+    """Build plans; optionally enrich prose fields with the LLM layer.
+
+    With ``llm_client`` set, plans are enriched in batches of
+    ``llm_batch_size`` cases per LLM call (default 20, so 500 cases =
+    25 calls, inside OpenRouter free's 50/day; batch_size=1 restores
+    one call per case). Allocations, unallocated budget and
+    decision metrics are asserted byte-identical to the deterministic run;
+    per-case LLM failures fall back to deterministic text (see llm_agent).
+    """
     store = DataStore(data_dir)
     if requests_file != "marketing_requests.csv":
         # sample / alternate request file: swap in its rows, same evidence
@@ -766,6 +822,19 @@ def run_agent(data_dir, output_path, requests_file="marketing_requests.csv",
         store = alt
     tools = AgentTools(store)
     plans = [build_plan(store, req, tools) for req in store.requests]
+    if llm_client is not None:
+        from .llm_agent import enrich_plan, enrich_plans_batch
+        limit = len(plans) if llm_max_cases is None else llm_max_cases
+        if llm_batch_size and llm_batch_size > 1:
+            enrich_plans_batch(store, plans[:limit], llm_client,
+                               batch_size=llm_batch_size, tools=tools)
+        else:
+            for plan in plans[:limit]:
+                enrich_plan(store, plan, llm_client, tools)
+        for plan in plans[limit:]:
+            plan["llm"] = {"status": "skipped_max_cases",
+                           "rejected_sections": [], "review": None,
+                           "error": None}
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="", encoding="utf-8") as fh:
@@ -784,5 +853,6 @@ def run_agent(data_dir, output_path, requests_file="marketing_requests.csv",
                     "tool_calls": plan["trace"],
                     "allocations": plan["allocations"],
                     "unallocated_budget_usd": plan["unallocated_budget_usd"],
+                    "llm": plan.get("llm"),
                 }, ensure_ascii=False) + "\n")
     return plans

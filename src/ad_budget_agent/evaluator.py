@@ -199,7 +199,16 @@ def compare_sample(data_dir, sample_output_path) -> dict:
 
 
 def write_reports(result: dict, evaluation_path, usage_path,
-                  sample: dict | None = None, requests: int = 500):
+                  sample: dict | None = None, requests: int = 500,
+                  llm_usage: dict | None = None,
+                  llm_verdicts: dict | None = None):
+    """Write evaluation.md + usage_report.md.
+
+    ``llm_usage`` is LLMClient.summary() for the run that produced the
+    CSV (None = deterministic-only run, reported as honest zeros).
+    ``llm_verdicts`` is {case_id: verdict} from llm_agent.llm_evaluate,
+    merged alongside the deterministic per-case verdicts.
+    """
     evaluation_path = Path(evaluation_path)
     usage_path = Path(usage_path)
     evaluation_path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,11 +243,41 @@ def write_reports(result: dict, evaluation_path, usage_path,
                   "Creative/comparison/rationale wording is generated, not "
                   "copied from the worked plans, so agreement is reported "
                   "on allocations and metrics, not prose."]
+    if llm_verdicts:
+        counts = {}
+        for v in llm_verdicts.values():
+            counts[v["verdict"]] = counts.get(v["verdict"], 0) + 1
+        lines += ["", "## LLM evaluator (sampled, advisory)", "",
+                  "An LLM judge scored evidence / reasoning / constraints "
+                  "1-5 per sampled case from the same retrieved evidence. "
+                  "Deterministic verdicts below remain authoritative for "
+                  "hard constraints.", "",
+                  f"- Cases judged: {len(llm_verdicts)} "
+                  f"({', '.join(f'{k}={v}' for k, v in sorted(counts.items()))})",
+                  ""]
+        for case_id in sorted(llm_verdicts):
+            v = llm_verdicts[case_id]
+            scores = (f"evidence={v.get('evidence_score')} "
+                      f"reasoning={v.get('reasoning_score')} "
+                      f"constraints={v.get('constraints_score')}"
+                      if v["verdict"] != "ERROR" else "judge call failed")
+            lines.append(f"- {case_id}: LLM {v['verdict']} ({scores})")
+            for concern in v.get("concerns", []):
+                lines.append(f"  - concern: {concern}")
     lines += ["", "## Per-case verdicts", ""]
     for v in verdicts:
         lines.append(f"### {v['case_id']} — {v['verdict']}")
         for step in v["steps"]:
             lines.append(f"- {step}")
+        if llm_verdicts and v["case_id"] in llm_verdicts:
+            lv = llm_verdicts[v["case_id"]]
+            lines.append(f"- llm evaluator: {lv['verdict']}"
+                         + (f" (evidence={lv.get('evidence_score')}, "
+                            f"reasoning={lv.get('reasoning_score')}, "
+                            f"constraints={lv.get('constraints_score')})"
+                            if lv["verdict"] != "ERROR" else ""))
+            for concern in lv.get("concerns", []):
+                lines.append(f"- LLM concern: {concern}")
         for problem in v["problems"]:
             lines.append(f"- PROBLEM: {problem}")
         if not v["problems"]:
@@ -247,25 +286,76 @@ def write_reports(result: dict, evaluation_path, usage_path,
         lines.append("")
     evaluation_path.write_text("\n".join(lines), encoding="utf-8")
 
-    usage = ["# Usage report", "",
-             "Final full run that produced the submitted `output.csv`.", "",
-             "| Provider | Model | Calls | Input tokens | Output tokens | "
-             "Estimated cost (USD) |",
-             "| --- | --- | ---: | ---: | ---: | ---: |",
-             "| none (deterministic Python, standard library only) | "
-             "n/a | 0 | 0 | 0 | 0.00 |", "",
-             f"- Requests in run: {requests}",
-             "- Total model calls: 0",
-             "- Total tokens: 0 (0 input + 0 output)",
-             "- Average tokens per request: 0",
-             "- Estimated total cost: USD 0.00",
-             "- Estimated cost per request: USD 0.00", "",
-             "The agent core is deterministic code: tools, ranking, "
-             "guardrail/budget post-checks and the evaluator make no model "
-             "calls, so there is no model cost or sampling nondeterminism "
-             "in `output.csv`. An optional LLM narrator prompt is included "
-             "in `prompts/narrator.md` but is disabled by default and was "
-             "not used for this run. Re-running the documented command on "
-             "the same dataset reproduces the same file byte-for-byte.",
-             ""]
+    if llm_usage and llm_usage.get("calls"):
+        total_tokens = llm_usage["input_tokens"] + llm_usage["output_tokens"]
+        per_req = total_tokens / requests if requests else 0
+        cost_note = ("free-tier model, no per-token charge"
+                     if str(llm_usage.get("model", "")).endswith(
+                         ("/free", ":free")) else
+                     "estimated from LLM_INPUT_COST_PER_1M / "
+                     "LLM_OUTPUT_COST_PER_1M pricing configured for the run"
+                     if llm_usage.get("pricing_configured") else
+                     "pricing not configured (LLM_INPUT_COST_PER_1M / "
+                     "LLM_OUTPUT_COST_PER_1M unset), so cost is reported "
+                     "as 0.00 rather than guessed")
+        usage = ["# Usage report", "",
+                 "Final full run that produced the submitted `output.csv`.",
+                 "Hybrid agent: deterministic engine for every number, "
+                 "allocation and guardrail check; LLM layer for creative "
+                 "assessment, comparison interpretation, rationale and "
+                 "review (validator rejects invented numbers/IDs and any "
+                 "change to allocations or metrics).", "",
+                 "| Provider | Model | Calls | Input tokens | "
+                 "Output tokens | Estimated cost (USD) |",
+                 "| --- | --- | ---: | ---: | ---: | ---: |",
+                 f"| {llm_usage['provider']} | {llm_usage['model']} | "
+                 f"{llm_usage['calls']} | {llm_usage['input_tokens']} | "
+                 f"{llm_usage['output_tokens']} | "
+                 f"{llm_usage['cost_usd']:.4f} |", "",
+                 f"- Requests in run: {requests}",
+                 f"- Total model calls: {llm_usage['calls']} "
+                 f"({llm_usage['network_calls']} network requests incl. "
+                 f"retries, {llm_usage['cache_hits']} cache hits not "
+                 f"billed, {llm_usage['failures']} failures with "
+                 "deterministic fallback)",
+                 f"- Total tokens: {total_tokens} "
+                 f"({llm_usage['input_tokens']} input + "
+                 f"{llm_usage['output_tokens']} output)",
+                 f"- Average tokens per request: {per_req:.1f}",
+                 f"- Estimated total cost: USD {llm_usage['cost_usd']:.4f} "
+                 f"({cost_note})",
+                 f"- Estimated cost per request: USD "
+                 f"{llm_usage['cost_usd'] / requests:.6f}" if requests else
+                 "- Estimated cost per request: n/a", "",
+                 "Reproducibility: allocations, unallocated amounts and "
+                 "decision metrics are deterministic and identical with or "
+                 "without the LLM layer. LLM prose may vary between "
+                 "uncached runs (temperature is configurable); responses "
+                 "are cached by prompt hash in `.llm_cache/` (excluded "
+                 "from code.zip/GitHub), so a rerun with the same cache "
+                 "reproduces the same prose with zero new billed calls. "
+                 "See traces/llm_summary.json for the cache/usage summary.",
+                 ""]
+    else:
+        usage = ["# Usage report", "",
+                 "Final full run that produced the submitted `output.csv`.",
+                 "",
+                 "| Provider | Model | Calls | Input tokens | "
+                 "Output tokens | Estimated cost (USD) |",
+                 "| --- | --- | ---: | ---: | ---: | ---: |",
+                 "| none (deterministic Python, standard library only) | "
+                 "n/a | 0 | 0 | 0 | 0.00 |", "",
+                 f"- Requests in run: {requests}",
+                 "- Total model calls: 0",
+                 "- Total tokens: 0 (0 input + 0 output)",
+                 "- Average tokens per request: 0",
+                 "- Estimated total cost: USD 0.00",
+                 "- Estimated cost per request: USD 0.00", "",
+                 "This run did not use the LLM layer (--llm off, or no "
+                 "calls made), so model cost and sampling nondeterminism "
+                 "are zero and the documented command reproduces the file "
+                 "byte-for-byte. With --llm enabled, this report carries "
+                 "the real provider/model/calls/tokens/cost instead; "
+                 "allocations and metrics remain deterministic either way.",
+                 ""]
     usage_path.write_text("\n".join(usage), encoding="utf-8")

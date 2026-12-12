@@ -1,0 +1,22 @@
+{
+  "provider": "openrouter",
+  "model": "meta/muse-ember-1.1:free",
+  "models_returned": [
+    "meta/muse-ember-1.1:free"
+  ],
+  "pricing_configured": false,
+  "calls": 3,
+  "network_calls": 3,
+  "cache_hits": 483,
+  "input_tokens": 148113,
+  "output_tokens": 11946,
+  "total_tokens": 160059,
+  "cost_usd": 0.0,
+  "failures": 0,
+  "cases": 500,
+  "enrichment_statuses": {
+    "enriched": 384,
+    "partially_enriched": 116
+  },
+  "cache_dir_excluded_from_submission": true
+}

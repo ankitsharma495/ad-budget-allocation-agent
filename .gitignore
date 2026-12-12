@@ -16,6 +16,9 @@ demo/
 traces/
 evaluation/
 
+# LLM response cache (summary ships in traces/, cache does not)
+.llm_cache/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -1,14 +1,17 @@
 # Ad Budget Allocation Agent
 
-Deterministic, evidence-gated agent for the HackerRank Orchestrate
-December 2026 challenge ("Are the Campaigns Working?"). It recommends which
-ads to fund, where, and how much — within each client's budget and secondary
-limit — and leaves unsupported spend unallocated with a reason.
+Hybrid agent for the HackerRank Orchestrate December 2026 challenge
+("Are the Campaigns Working?"). It recommends which ads to fund, where, and
+how much — within each client's budget and secondary limit — and leaves
+unsupported spend unallocated with a reason.
 
-**No LLM is used in any number or allocation.** The core is Python 3.10+
-standard library only: zero model calls, zero API keys, zero cost, and
-byte-for-byte reproducible output. An optional narrator prompt lives in
-`prompts/narrator.md` and is disabled by default.
+**Architecture in one line:** a deterministic, evidence-gated engine owns
+every number, allocation and guardrail check; an LLM reasoning layer
+(batched: 20 cases per call by default) owns creative assessment, comparison interpretation,
+rationale/triggers and a challenge review of the plan — behind a validator
+that rejects invented numbers/IDs and any change to allocations or metrics.
+Python 3.10+ standard library only, no keys in code. Without `--llm` the
+run is deterministic-only: zero model calls, byte-for-byte reproducible.
 
 ## Reproduce `output.csv` (one command)
 
@@ -38,6 +41,18 @@ dataset/
   ad_limits.sqlite  ab_tests.sqlite  video_segment_metrics.sqlite
 ```
 
+Hybrid run with the LLM layer (OpenRouter free shown — the chosen final
+run; Groq/OpenAI/Anthropic also supported). Allocations, unallocated amounts and decision metrics are
+identical to the deterministic run — only creative/comparison/rationale
+prose is enriched, and the usage report carries real calls/tokens/cost:
+
+```bash
+LLM_PROVIDER=openrouter OPENROUTER_API_KEY=... \
+python3 run.py --data dataset-repo/dataset --output output.csv \
+    --trace traces/scored_trace.jsonl --evaluate --llm \
+    --llm-evaluate sample
+```
+
 Demo without the dataset (synthetic trap fixtures, clearly not scored):
 
 ```bash
@@ -61,10 +76,24 @@ src/ad_budget_agent/
                 hard post-check, exact CSV output contract.
   evaluator.py  Independent evidence/reasoning/decision checks that read
                 output.csv back from disk; worked-sample comparison;
-                evaluation.md + usage_report.md writers.
+                evaluation.md + usage_report.md writers (deterministic
+                verdicts + optional LLM-judge section + real usage).
+  llm.py        Provider-agnostic LLM client: OpenAI-compatible APIs
+                (OpenAI/Groq/OpenRouter/custom base_url) and Anthropic
+                Messages; structured JSON + schema validation with
+                retry-on-invalid; usage/token/cost accounting; prompt-
+                hash response cache; timeouts; 429/5xx backoff; explicit
+                User-Agent (Groq/Cloudflare rejects urllib's default).
+                Transport is injectable for tests and local auth wrappers.
+  llm_agent.py  Evidence payload builder, one-call-per-case enrichment
+                (creative/comparison/rationale/review), deterministic
+                validator post-check, per-case fallback, LLM evaluator.
   fixtures.py   Synthetic dataset in the real schema exercising the traps.
-tests/test_agent.py   16 stdlib unittests (traps + contract + samples).
-prompts/narrator.md   Optional, disabled LLM narrator prompt.
+tests/          31 stdlib unittests (traps + contract + samples + mocked
+                LLM transport: schema retry, cache, backoff, invented-
+                number rejection, fallback, allocations unchanged).
+prompts/        system.md, creative.md, comparison.md, rationale.md,
+                evaluator.md (+ legacy narrator.md).
 ```
 
 ### Tools
@@ -143,15 +172,98 @@ consistent), and **decision** (budget, unallocated reconciliation,
 eligibility, scope caps, current ad limits, secondary limit met by every
 funded placement, no funding on pending/unavailable primary evidence).
 It emits one verdict per scored `case_id` in `evaluation/evaluation.md`
-and the token/cost report in `evaluation/usage_report.md` (0 model
-calls, 0 tokens, USD 0.00 — stated honestly; the deterministic core has
-no sampling nondeterminism).
+and the token/cost report in `evaluation/usage_report.md` (real
+provider/model/calls/tokens/cost for `--llm` runs; honest zeros for
+deterministic-only runs). With `--llm-evaluate`, an LLM judge additionally
+scores evidence/reasoning/constraints 1-5 on a sample (default 37 cases)
+and its verdicts/concerns are merged into `evaluation.md` alongside the
+authoritative deterministic verdicts.
 
 Validation on the 37 worked samples: **37/37 exact allocation sets,
 37/37 exact unallocated amounts, 270/270 decision-metric entries**
 matching value/status/`meets_limit`. Creative/comparison/rationale prose
 is generated, not copied, so agreement is claimed on allocations and
 metrics, not wording.
+
+## LLM layer (hybrid design)
+
+```text
+dataset --> tools (brief / performance / creative / compare)
+        --> deterministic engine: metrics, ranking, allocations,
+            guardrail + budget post-check        [owns all numbers]
+        --> evidence payload (brief, metrics, creative copy/media +
+            video segments, comparisons) as DATA, injection-guarded
+        --> LLM, batched 20 cases/call: creative assessment + recs,
+            comparison interpretation, rationale + what-would-change
+            triggers, challenge/review verdict, cited evidence claims
+        --> deterministic validator: allocations / unallocated /
+            decision_metrics asserted byte-identical; any invented
+            number or ID rejects that section (deterministic text kept);
+            evidence claims must cite existing source IDs
+        --> output.csv + traces (incl. traces/llm_summary.json)
+        --> evaluator: deterministic checks for all cases +
+            optional LLM judge on a sample (--llm-evaluate)
+```
+
+Why hybrid: the challenge warns against purely deterministic/regex code,
+and creative/comparison judgment is exactly where an LLM adds value — but
+money movement must never depend on sampling. So the LLM reasons and
+explains; code decides and verifies. Per-case LLM failure falls back to
+the deterministic plan and is logged in the trace; the run never fails
+because the model did.
+
+### Configuration (environment only, never keys in code)
+
+| Env var | Meaning |
+| --- | --- |
+| `LLM_PROVIDER` | `groq` \| `openai` \| `openrouter` \| `anthropic` \| `custom` |
+| `LLM_MODEL` | model name (OpenRouter default `openrouter/free`; pin a `:free` model for reproducibility — the actual model returned per call is recorded in the trace/usage summary either way. Groq default `openai/gpt-oss-120b`) |
+| `LLM_API_KEY` | generic key, or `GROQ_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY` |
+| `LLM_BASE_URL` | override API base (required for `custom`) |
+| `LLM_INPUT_COST_PER_1M`, `LLM_OUTPUT_COST_PER_1M` | pricing for the usage report; Groq `openai/gpt-oss-120b` defaults to $0.15 / $0.60 per 1M, other models report cost as not configured unless set |
+| `LLM_CACHE_DIR` | response cache (default `.llm_cache/`, gitignored, excluded from code.zip; only `traces/llm_summary.json` ships) |
+| `LLM_TIMEOUT_S`, `LLM_MAX_TOKENS`, `LLM_TEMPERATURE`, `LLM_JSON_MODE` | call tuning |
+
+```bash
+# OpenRouter free (chosen for the final run; 20 req/min, 50 req/day
+# without credits -- pacing + batching + per-case cache are built for it)
+LLM_PROVIDER=openrouter OPENROUTER_API_KEY=... \
+python3 run.py --data dataset-repo/dataset --output output.csv \
+    --trace traces/scored_trace.jsonl --evaluate --llm --llm-evaluate sample
+
+# Groq / OpenAI / Anthropic: swap provider + key env var
+LLM_PROVIDER=groq      GROQ_API_KEY=...      python3 run.py ... --llm
+LLM_PROVIDER=openai    OPENAI_API_KEY=...    python3 run.py ... --llm
+LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=... python3 run.py ... --llm
+```
+
+Structured output: enrichment must return `{creative_assessment,
+creative_recommendations[{ad_variant_id, element, proposed_change,
+reference, reason, source_id}], comparison_interpretation, rationale,
+what_would_change[], review{verdict, confidence, concerns[]},
+evidence_claims[{source_id, detail}]}`; the LLM evaluator returns
+`{verdict: PASS|CONCERN|FAIL, evidence_score, reasoning_score,
+constraints_score, concerns[]}`. Both are schema-validated in code
+(`llm_agent.ENRICHMENT_SCHEMA` / `EVALUATOR_SCHEMA`) with retry-on-invalid.
+
+Call budget (free-tier aware): enrichment is **batched, 20 cases per
+chat completion by default** (`--llm-batch-size`), returning a structured
+JSON array keyed by `case_id` with per-case validation/fallback; the LLM
+evaluator batches the same way. Final run: 500/20 = **25 enrichment calls
++ 37/20 = 2 evaluator calls = 27 calls total**, inside OpenRouter free's
+50/day, paced to 20/min (`LLM_REQUESTS_PER_MINUTE`, default 20 for
+OpenRouter) with `Retry-After` respected on 429s. Per-case results are
+cached (`.llm_cache/cases/`), so an interrupted run resumes by sending
+only unfinished cases — no quota is re-spent. Measured evidence payloads
+are ~5.5-11.8k chars/case (median ~9.2k) plus ~3.5k chars of system
+prompt, roughly 3.2k input tokens/case; a 20-case batch is therefore
+~65k input tokens, so pick a free model whose context fits that (or lower
+`--llm-batch-size`, trading calls for context). `openrouter/free` routes
+to a concrete free model per call; the actual model returned is recorded
+in `traces/llm_summary.json` and the usage report, and `LLM_MODEL` can pin
+a specific `:free` model instead. `--llm-max-cases N` caps enrichment for
+smoke tests; `--llm-batch-size 1` restores one call per case on paid
+providers.
 
 ## Assumptions and resolved open questions
 
@@ -173,9 +285,10 @@ metrics, not wording.
 
 - `output.csv` — generated by the command above (500 rows). Never
   hand-edit; fix the code and rerun.
-- `code.zip` — this tree (agent, evaluator, tools, prompts, tests,
-  README, dependency manifest, scored traces, both evaluation reports),
-  excluding the supplied dataset, media, caches and any credentials.
+- `code.zip` — this tree (agent incl. LLM layer, evaluator, tools,
+  prompts, tests, README, dependency manifest, scored traces incl.
+  `traces/llm_summary.json`, both evaluation reports), excluding the
+  supplied dataset, media, `.llm_cache/` and any credentials.
   Inside the ZIP, reports sit at `evaluation/evaluation.md` and
   `evaluation/usage_report.md`.
 - `chat_transcript.zip` — `log.txt` + `agent-trace.zip` at the archive
