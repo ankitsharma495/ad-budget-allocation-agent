@@ -223,6 +223,7 @@ because the model did.
 | `LLM_INPUT_COST_PER_1M`, `LLM_OUTPUT_COST_PER_1M` | pricing for the usage report; Groq `openai/gpt-oss-120b` defaults to $0.15 / $0.60 per 1M, other models report cost as not configured unless set |
 | `LLM_CACHE_DIR` | response cache (default `.llm_cache/`, gitignored, excluded from code.zip; only `traces/llm_summary.json` ships) |
 | `LLM_TIMEOUT_S`, `LLM_MAX_TOKENS`, `LLM_TEMPERATURE`, `LLM_JSON_MODE` | call tuning |
+| `LLM_VLM_MODEL` | vision model for `--vlm` (default `nvidia/nemotron-3.5-super-vl:free`) |
 
 ```bash
 # OpenRouter free (chosen for the final run; 20 req/min, 50 req/day
@@ -264,6 +265,40 @@ in `traces/llm_summary.json` and the usage report, and `LLM_MODEL` can pin
 a specific `:free` model instead. `--llm-max-cases N` caps enrichment for
 smoke tests; `--llm-batch-size 1` restores one call per case on paid
 providers.
+
+## VLM media-inspection layer (`--vlm`)
+
+The text layers only see ad copy, media paths and segment metrics; the
+VLM layer opens the actual local media files of every funded ad
+(`src/ad_budget_agent/vlm.py`, prompt in `prompts/vlm.md`):
+
+- **Still extraction:** JPEG/PNG/WebP resized to <=768px (Pillow if
+  available, raw bytes otherwise); MP4/MOV/WebM sampled with `ffmpeg`
+  at ~1s, plus ~5s when the clip is longer than 8s. Missing files or a
+  missing `ffmpeg` degrade to a per-media fallback, never a crash.
+- **Batched inspection:** 8 media per chat completion
+  (`--vlm-batch-size`) with interleaved text labels (media_path,
+  ad_id, copy as DATA) and `image_url` data-URL parts. The 56 funded
+  unique media therefore cost **7 calls**. Model: `LLM_VLM_MODEL`,
+  default `nvidia/nemotron-3.5-super-vl:free` (multimodal,
+  OpenAI-compatible); OpenRouter reasoning is kept minimal/excluded.
+  Structured JSON `{results: [{media_path, visible_product,
+  on_screen_text, dominant_visual, brand_visible,
+  instruction_like_text, keep_visible}]}` is schema-validated with
+  retry-on-invalid, exactly like the text layer.
+- **Injection guard:** on-screen text is DATA. The prompt requires
+  instruction-like text in a creative to be flagged
+  (`instruction_like_text`), never obeyed.
+- **Merge:** each funded ad with a successful inspection gains a
+  creative-recommendation entry (`element: "visual (VLM-inspected)"`,
+  "Keep visible: ...", reference = media_path, full `vlm_finding`
+  attached). Allocations, unallocated budget and decision metrics are
+  asserted byte-identical before/after the merge.
+- **Cache/cost:** per-media results cached in `.llm_cache/vlm/`
+  keyed by file-content hash + model (excluded from code.zip/GitHub),
+  so reruns spend no quota. `traces/vlm_summary.json` records media
+  inspected, calls, tokens, failures and the actual model returned.
+  On the free model the marginal cost is USD 0.
 
 ## Assumptions and resolved open questions
 

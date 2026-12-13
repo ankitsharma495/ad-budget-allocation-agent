@@ -791,7 +791,8 @@ def plan_row(plan: dict) -> dict:
 
 def run_agent(data_dir, output_path, requests_file="marketing_requests.csv",
               trace_path=None, llm_client=None, llm_max_cases=None,
-              llm_batch_size=20) -> list[dict]:
+              llm_batch_size=20, vlm_client=None,
+              vlm_batch_size=8) -> list[dict]:
     """Build plans; optionally enrich prose fields with the LLM layer.
 
     With ``llm_client`` set, plans are enriched in batches of
@@ -835,6 +836,27 @@ def run_agent(data_dir, output_path, requests_file="marketing_requests.csv",
             plan["llm"] = {"status": "skipped_max_cases",
                            "rejected_sections": [], "review": None,
                            "error": None}
+    if vlm_client is not None:
+        # VLM media inspection of funded creatives (see vlm.py):
+        # merges visual findings into creative recommendations only;
+        # allocations/metrics asserted unchanged there.
+        from .vlm import apply_vlm_findings
+        vlm_summary = apply_vlm_findings(
+            store, plans, vlm_client, data_dir=data_dir,
+            batch_size=vlm_batch_size)
+        if trace_path:
+            summary_path = Path(trace_path).parent / "vlm_summary.json"
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            summary_path.write_text(json.dumps(vlm_summary, indent=2),
+                                    encoding="utf-8")
+        print(f"vlm: {vlm_summary['provider']}/{vlm_summary['model']} "
+              f"media={vlm_summary['media_inspected']}/"
+              f"{vlm_summary['media_requested']} "
+              f"calls={vlm_summary['calls']} "
+              f"cache_hits={vlm_summary['cache_hits']} "
+              f"fallbacks={vlm_summary['media_fallback']} "
+              f"tokens={vlm_summary['input_tokens']}+"
+              f"{vlm_summary['output_tokens']}")
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="", encoding="utf-8") as fh:
@@ -854,5 +876,6 @@ def run_agent(data_dir, output_path, requests_file="marketing_requests.csv",
                     "allocations": plan["allocations"],
                     "unallocated_budget_usd": plan["unallocated_budget_usd"],
                     "llm": plan.get("llm"),
+                    "vlm": plan.get("vlm"),
                 }, ensure_ascii=False) + "\n")
     return plans

@@ -31,7 +31,7 @@ from ad_budget_agent.llm import LLMClient, LLMConfig, LLMConfigError  # noqa: E4
 
 def _llm_client(args):
     """Build the LLM client from env, or exit clearly before any output."""
-    if not (args.llm or args.llm_evaluate):
+    if not (args.llm or args.llm_evaluate or args.vlm):
         return None
     try:
         config = LLMConfig.from_env()
@@ -94,6 +94,16 @@ def main():
                          "OpenRouter free 20/min + 50/day; 1 = per-case)")
     ap.add_argument("--llm-max-cases", type=int, default=None,
                     help="enrich at most N cases (smoke test / cost cap)")
+    ap.add_argument("--vlm", action="store_true",
+                    help="inspect funded creatives' actual media files "
+                         "with a vision model (env LLM_VLM_MODEL, "
+                         "default nvidia/nemotron-3.5-super-vl:free) "
+                         "and merge visual findings into creative "
+                         "recommendations. Implies an LLM client; "
+                         "allocations/metrics stay deterministic.")
+    ap.add_argument("--vlm-batch-size", type=int, default=8,
+                    help="media files per VLM call (default 8: 56 "
+                         "funded unique media = 7 calls)")
     ap.add_argument("--llm-cache-dir", default=None,
                     help="response cache dir (default .llm_cache, "
                          "excluded from code.zip/GitHub)")
@@ -107,7 +117,9 @@ def main():
                           trace_path="traces/demo_trace.jsonl",
                           llm_client=client if args.llm else None,
                           llm_max_cases=args.llm_max_cases,
-                          llm_batch_size=args.llm_batch_size)
+                          llm_batch_size=args.llm_batch_size,
+                          vlm_client=client if args.vlm else None,
+                          vlm_batch_size=args.vlm_batch_size)
         llm_verdicts = _maybe_llm_evaluate(args, client, "demo_data", plans)
         result = evaluate("demo_data", "demo/demo-output.csv")
         write_reports(result, "demo/evaluation.md", "demo/usage_report.md",
@@ -124,7 +136,9 @@ def main():
                       trace_path=args.trace,
                       llm_client=client if args.llm else None,
                       llm_max_cases=args.llm_max_cases,
-                          llm_batch_size=args.llm_batch_size)
+                      llm_batch_size=args.llm_batch_size,
+                      vlm_client=client if args.vlm else None,
+                      vlm_batch_size=args.vlm_batch_size)
     print(f"{len(plans)} rows -> {args.output}")
     llm_verdicts = _maybe_llm_evaluate(args, client, args.data, plans)
     _write_llm_summary(client, plans)

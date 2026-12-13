@@ -285,7 +285,9 @@ class LLMClient:
         self._last_call_at: float | None = None
 
     # -- request builders -------------------------------------------------
-    def _request(self, system: str, user: str):
+    def _request(self, system: str, user):
+        # user: str, or OpenAI-style content parts (text + image_url)
+        # for multimodal/VLM calls (see vlm.py).
         cfg = self.config
         if cfg.kind == "anthropic":
             url = f"{cfg.base_url}/v1/messages"
@@ -412,7 +414,7 @@ class LLMClient:
                        f"{self.config.schema_retries + 1} attempts: "
                        f"{last_error}")
 
-    def _call(self, system: str, user: str) -> tuple[str, int, int]:
+    def _call(self, system: str, user) -> tuple[str, int, int]:
         url, headers, payload = self._request(system, user)
         delay = 1.0
         for attempt in range(self.config.max_retries + 1):
